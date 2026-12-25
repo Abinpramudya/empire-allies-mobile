@@ -1,8 +1,24 @@
 package init
 {
+   import zlabs.rendering.renderingISO.IsoViewComponent;
+   import events.IsoViewEvent;
+   import core.worlds.islandworld.IslandWorld;
+   import core.managers.BuildManager;
+   import core.gamemode.island.GMIsland;
+   import core.gamemode.PlacementRect;
+   import core.gamemode.GridPointer;
+   import core.gamemode.GMWarehouseObjectPlace;
+   import core.gamemode.GMObjectPlace;
+   import core.gamemode.GameModeManager;
+   import core.gamemode.GameMode;
+   import as3isolib.geom.Pt;
+   import as3isolib.geom.IsoMath;
+   import as3isolib.display.IsoView;
+   import rendering.rendering2d.FullScreenBorders;
    import Cache.Init.ZCacheInit;
    import Engine.Init.InitializationAction;
    import Engine.Managers.AssetUrlManager;
+   import Engine.Managers.TransactionManager;
    import core.ZGlobal;
    import core.gameobjects.CrewTemplateWrapper;
    import core.gameobjects.GameItem;
@@ -28,7 +44,15 @@ package init
    import core.managers.resourceContractOverridesManager.ResourceContractOverridesManager;
    import core.managers.unitClassManager.UnitClassManager;
    import core.managers.unitTestManager.UnitTestManager;
+   import core.managers.tutorialManager.TutorialManager;
    import core.managers.weaponManager.WeaponManager;
+   import core.ui.UIManager;
+   import core.ui.menuitem.ContextualBarUIItem;
+   import core.ui.menuitem.MenuItem;
+   import core.ui.menuitem.OptionUIItem;
+   import core.ui.menuitem.SettingsUIItem;
+   import zlabs.managers.PopupManager;
+   import zlabs.sound.SoundManager;
    import core.managers.worldEventManager.WorldEventManager;
    import core.player.Player;
    import core.player.questTrees.PlayerQuestTrees;
@@ -42,7 +66,10 @@ package init
    import core.views.ViewComponent;
    import core.views.ViewManager;
    import flash.utils.ByteArray;
+   import flash.events.MouseEvent;
    import flash.utils.Dictionary;
+   import displays.screens.Store;
+   import zlabs.managers.WindowManager;
    import flash.utils.getDefinitionByName;
    import resources.PostLoadManager;
    import sound.ButtonSound;
@@ -172,9 +199,21 @@ package init
          }
          try { ExternalInterface.addCallback("rteCount",rteCount); } catch(e:Error) {}   // debug: display-tree census
          try { ExternalInterface.addCallback("rteStopHidden",rteStopHidden); } catch(e:Error) {}   // debug experiment
+         try { ExternalInterface.addCallback("rteHidden",rteHidden); } catch(e:Error) {}   // debug: hidden subtrees
+         try { ExternalInterface.addCallback("rteShop",rteShop); } catch(e:Error) {}   // debug: open / close the shop
          try { ExternalInterface.addCallback("rteFx",rteFx); } catch(e:Error) {}   // debug: objects that need offscreen rendering
          try { ExternalInterface.addCallback("rteSea",rteSea); } catch(e:Error) {}   // debug experiment
+         try { ExternalInterface.addCallback("rteDbg",rteDbg); } catch(e:Error) {}   // debug experiment
          try { ExternalInterface.addCallback("rteAddCash",rteAddCash); } catch(e:Error) {}   // medal menu on the mobile page
+         try { ExternalInterface.addCallback("rteFlush",rteFlush); } catch(e:Error) {}   // leaving the game for the main menu
+         try { ExternalInterface.addCallback("rteHud",rteHud); } catch(e:Error) {}   // which of the page's buttons fit now
+         try { ExternalInterface.addCallback("rteZoom",rteZoom); } catch(e:Error) {}   // page's zoom buttons and pinch
+         try { ExternalInterface.addCallback("rteTouch",rteTouch); } catch(e:Error) {}   // touch: what is under the finger
+         try { ExternalInterface.addCallback("rteCamera",rteCamera); } catch(e:Error) {}
+         try { ExternalInterface.addCallback("rteCameraEnd",rteCameraEnd); } catch(e:Error) {}
+         try { ExternalInterface.addCallback("rteUnhover",rteUnhover); } catch(e:Error) {}
+         try { ExternalInterface.addCallback("rteFriends",rteFriends); } catch(e:Error) {}   // page's friends button
+         try { ExternalInterface.addCallback("rteSound",rteSound); } catch(e:Error) {}   // page's sound setting
          this.m_settingsUrl = param1;
          this.m_attributes = new Dictionary();
          this.m_itemTypes = new Dictionary();
@@ -221,7 +260,7 @@ package init
             var r:DisplayObject = viewRenderer(v);
             if(r) views += " " + v.name + (r.stage ? "(on)" : "(off)") + "=" + countMc(r);
          }
-         var out:String = "all=" + c.all + " mc=" + c.mc + " playing=" + c.playing + " hiddenMc=" + c.hiddenMc + " filtered=" + c.filtered + " nativeOffStage=" + MovieController.offStageCount() + " | views:" + views;
+         var out:String = "all=" + c.all + " mc=" + c.mc + " playing=" + c.playing + " hiddenMc=" + c.hiddenMc + " filtered=" + c.filtered + " | views:" + views;
          for(var j:int = 0; j < Math.min(20,top.length); j++) out += " | " + top[j].v + " " + top[j].n;
          return out;
       }
@@ -235,7 +274,187 @@ package init
          return ZGlobal.player.cash;
       }
       
+      // The game holds its actions for up to 5 s before sending them to the server. The page calls this before it
+      // leaves the game, until it returns 0 (= nothing left to send).
+      public static function rteFlush() : int
+      {
+         TransactionManager.sendAllTransactions(true);
+         return TransactionManager.transactionQueueLength;
+      }
+      
+      // The page asks this twice a second to know which of its own buttons to show:
+      // 1 = the island can be zoomed, 2 = there is a friends bar, 4 = a window or a fold-out menu is open, 8 = the friends bar is unfolded,
+      // 16 = a battle with side panels.
+      public static function rteHud() : int
+      {
+         var column:MenuItem = UIManager.instance.getMenuItemByName(SettingsUIItem.ITEM_ID);
+         var bar:ContextualBarUIItem = ContextualBarUIItem.getContextualBar() as ContextualBarUIItem;
+         if(column == null || bar == null) return 0;
+         // The page's buttons replace the game's column of small ones, except in the tutorial, which points at it.
+         var tutorial:Boolean = TutorialManager.instance.active;
+         column.visible = tutorial;
+         if(tutorial) bar.folded = false;
+         var zoomIn:Object = Object(column.getChildAt(0)).menu.zoomin_bt;
+         return (zoomIn.visible && !tutorial ? 1 : 0) | (bar.foldable && !tutorial ? 2 : 0)
+            | (WindowManager.instance.windows.length + PopupManager.instance.windows.length > 0 || OptionUIItem.instance.popoutOpen ? 4 : 0) | (bar.folded ? 0 : 8)
+            | (FullScreenBorders.shown && FullScreenBorders.side ? 16 : 0)
+            | (rteTouch() & 12) * 8;   // 32: a new building waits for its place, 64: any does
+      }
+      
+      public static function rteZoom(param1:Boolean) : void
+      {
+         if((rteHud() & 5) != 1) return;
+         var column:SettingsUIItem = UIManager.instance.getMenuItemByName(SettingsUIItem.ITEM_ID) as SettingsUIItem;
+         if(param1) column.zoomIn(); else column.zoomOut();
+      }
+      
+      private static var rteOverUI:Boolean = false;
+      
+      private static var rteListening:Boolean = false;
+      
+      private static var rtePanned:Number = 0;
+      
+      // For the page's touch layer, right after it moved the cursor to the finger. 0: something made for a mouse
+      // (buttons, windows, battles, the tutorial). Otherwise the island, 1, and 2: the finger is on something,
+      // 4: a new building waits for its place, 8: any building or unit does.
+      public static function rteTouch() : int
+      {
+         var top:GameMode = GameModeManager.instance.getTopGameMode();
+         if(!rteListening)
+         {
+            rteListening = true;
+            Zlab.mainStage.addEventListener(MouseEvent.MOUSE_OVER,function(event:MouseEvent):void
+            {
+               rteOverUI = UIManager.instance.uiDisplay.contains(event.target as DisplayObject);
+            });
+            UIManager.instance.uiDisplay.addEventListener(MouseEvent.MOUSE_OUT,function(event:MouseEvent):void
+            {
+               rteOverUI = false;
+            });
+         }
+         if(!(top is GMIsland) || rteOverUI || ZGlobal.stencilActive || TutorialManager.instance.active || WindowManager.instance.windows.length + PopupManager.instance.windows.length > 0) return 0;
+         return 1 | (GridPointer.over ? 2 : 0) | (PlacementRect.shown ? 8 | (top is GMObjectPlace || top is GMWarehouseObjectPlace ? 4 : 0) : 0);
+      }
+      
+      // Moves the island by param1, param2 (stage pixels) with the fingers and zooms by param3 around param4, param5.
+      public static function rteCamera(param1:Number, param2:Number, param3:Number, param4:Number, param5:Number) : void
+      {
+         var column:SettingsUIItem = UIManager.instance.getMenuItemByName(SettingsUIItem.ITEM_ID) as SettingsUIItem;
+         var view:IsoView = IsoViewComponent(ViewManager.instance.getComponentFromView(IslandWorld.ID,IsoViewComponent)).isoView;
+         var before:Number = view.currentZoom;
+         var edge:Number = BuildManager.instance.width * ZGlobal.cellSize;
+         var target:Pt = view.currentPt;
+         if(param3 != 1) column.rteZoomBy(param3);
+         var after:Number = view.currentZoom;
+         param4 -= Zlab.mainStage.stageWidth / 2;
+         param5 -= Zlab.mainStage.stageHeight / 2;
+         target.x += (param4 - param1) / before - param4 / after;
+         target.y += (param5 - param2) / before - param5 / after;
+         IsoMath.screenToIso(target);
+         target.x = Math.max(0,Math.min(edge,target.x));
+         target.y = Math.max(0,Math.min(edge,target.y));
+         IsoMath.isoToScreen(target);
+         var from:Pt = view.currentPt;
+         view.pan(target.x - from.x,target.y - from.y);
+         // the same signal as after dragging with a mouse: load what has come into view
+         rtePanned += Math.abs(param1) + Math.abs(param2) + Math.abs(after - before) * 1000;
+         if(rtePanned > ZGlobal.cellSize)
+         {
+            rtePanned = 0;
+            GameModeManager.instance.dispatchEvent(new IsoViewEvent(IsoViewEvent.ISOVIEW_PAN));
+         }
+      }
+      
+      public static function rteCameraEnd(param1:Boolean) : void
+      {
+         if(param1) SettingsUIItem(UIManager.instance.getMenuItemByName(SettingsUIItem.ITEM_ID)).rteZoomEnd();
+         else GameModeManager.instance.dispatchEvent(new IsoViewEvent(IsoViewEvent.ISOVIEW_PAN));
+      }
+      
+      // The finger is gone: no highlight or tooltip stays behind.
+      public static function rteUnhover() : void
+      {
+         if(rteTouch() & 1) GameModeManager.instance.getTopGameMode().focusLost();
+      }
+      
+      public static function rteFriends(param1:Boolean) : void
+      {
+         var bar:ContextualBarUIItem = ContextualBarUIItem.getContextualBar() as ContextualBarUIItem;
+         if(bar) bar.folded = !param1;
+      }
+      
+      // Turns music and effects on or off. Not saved with the island: the page sets it at every start.
+      public static function rteSound(param1:Boolean, param2:Boolean) : void
+      {
+         if(Zlab.soundManager.getCategoryMuted(SoundManager.MUSIC_MIXER_CATEGORY) == param1) Zlab.soundManager.toggleMusic();
+         if(Zlab.soundManager.getCategoryMuted(SoundManager.SFX_MIXER_CATEGORY) == param2) Zlab.soundManager.toggleSFX();
+      }
+      
       // Debug: on-stage objects with filters / blend mode / cacheAsBitmap, largest first.
+      // debug experiment: rteDbg("stop"|"nofx", "lightningCard_mc") stops the clips / strips the filters in
+      // every subtree whose root has that instance name; returns how many objects it changed
+      public static function rteDbg(cmd:String, name:String) : int
+      {
+         var n:int = 0;
+         var apply:Function = function(d:DisplayObject):void
+         {
+            if(cmd == "stop" && d is MovieClip) { MovieClip(d).stop(); n++; }
+            if(cmd == "nofx" && d.filters && d.filters.length > 0) { d.filters = []; n++; }
+            var dc:DisplayObjectContainer = d as DisplayObjectContainer;
+            if(dc) for(var i:int = 0; i < dc.numChildren; i++) apply(dc.getChildAt(i));
+         };
+         var walk:Function = function(d:DisplayObject):void
+         {
+            if(d.name == name && (cmd == "hide" || cmd == "show")) { d.visible = cmd == "show"; n++; return; }
+            if(d.name == name) { apply(d); return; }
+            var dc:DisplayObjectContainer = d as DisplayObjectContainer;
+            if(dc) for(var i:int = 0; i < dc.numChildren; i++) walk(dc.getChildAt(i));
+         };
+         if(GlobalEngine.stage) walk(GlobalEngine.stage);
+         return n;
+      }
+
+      // Debug: invisible subtrees by number of movie clips, largest first.
+      public static function rteHidden() : String
+      {
+         var by:Object = {};
+         var walk:Function = function(d:DisplayObject, path:String):void
+         {
+            path += "/" + (d.name == null || d.name.indexOf("instance") == 0 ? getQualifiedClassName(d).split("::").pop() : d.name);
+            if(!d.visible) { by[path] = int(by[path]) + countMc(d); return; }
+            var dc:DisplayObjectContainer = d as DisplayObjectContainer;
+            if(dc) for(var i:int = 0; i < dc.numChildren; i++) walk(dc.getChildAt(i),path);
+         };
+         if(GlobalEngine.stage) walk(GlobalEngine.stage,"");
+         var top:Array = [];
+         for(var k:String in by) top.push({"n":k,"v":by[k]});
+         top.sortOn("v",Array.NUMERIC | Array.DESCENDING);
+         var out:String = "";
+         for(var j:int = 0; j < Math.min(40,top.length); j++) out += " | " + top[j].v + " " + top[j].n;
+         return out;
+      }
+
+      // Debug: open the shop, or press its close button; returns the number of open windows.
+      public static function rteShop(param1:Boolean) : int
+      {
+         if(param1)
+         {
+            WindowManager.instance.push(new Store(null));
+         }
+         else if(WindowManager.instance.displayedWindow is Store)
+         {
+            var press:Function = function(d:DisplayObject):Boolean
+            {
+               if(d.name == "exit_bt") { d.dispatchEvent(new MouseEvent(MouseEvent.MOUSE_UP)); return true; }
+               var dc:DisplayObjectContainer = d as DisplayObjectContainer;
+               if(dc) for(var i:int = 0; i < dc.numChildren; i++) if(press(dc.getChildAt(i))) return true;
+               return false;
+            };
+            press(DisplayObject(WindowManager.instance.displayedWindow));
+         }
+         return WindowManager.instance.windows.length;
+      }
+
       public static function rteFx() : String
       {
          var list:Array = [];
@@ -548,14 +767,14 @@ package init
       {
          var list:XMLList = null;
          var result:XML = null;
-         var id:String = param1;
+         var idArg:String = param1;
          if(Config.usingIndexedSettings)
          {
-            list = this.m_rawXml.letters["letter_" + id.replace("\'","")];
+            list = this.m_rawXml.letters["letter_" + idArg.replace("\'","")];
          }
          else
          {
-            list = this.m_rawXml.letters.letter.(@id == id);
+            list = this.m_rawXml.letters.letter.(@id == idArg);
          }
          result = null;
          if(list.length())
@@ -574,14 +793,14 @@ package init
       {
          var list:XMLList = null;
          var result:XML = null;
-         var id:String = param1;
+         var idArg:String = param1;
          if(Config.usingIndexedSettings)
          {
-            list = this.m_rawXml.speeches["speech_" + id];
+            list = this.m_rawXml.speeches["speech_" + idArg];
          }
          else
          {
-            list = this.m_rawXml.speeches.speech.(@id == id);
+            list = this.m_rawXml.speeches.speech.(@id == idArg);
          }
          result = null;
          if(list.length())
@@ -612,14 +831,14 @@ package init
       {
          var list:XMLList = null;
          var result:XML = null;
-         var id:String = param1;
+         var idArg:String = param1;
          if(Config.usingIndexedSettings)
          {
-            list = this.m_rawXml.conversations["conversation_" + id];
+            list = this.m_rawXml.conversations["conversation_" + idArg];
          }
          else
          {
-            list = this.m_rawXml.conversations.conversation.(@id == id);
+            list = this.m_rawXml.conversations.conversation.(@id == idArg);
          }
          result = null;
          if(list.length())
@@ -633,14 +852,14 @@ package init
       {
          var list:XMLList = null;
          var result:XML = null;
-         var id:String = param1;
+         var idArg:String = param1;
          if(Config.usingIndexedSettings)
          {
-            list = this.m_rawXml.episodes["episode_" + id];
+            list = this.m_rawXml.episodes["episode_" + idArg];
          }
          else
          {
-            list = this.m_rawXml.episodes.episode.(@id == id);
+            list = this.m_rawXml.episodes.episode.(@id == idArg);
          }
          result = null;
          if(list.length())
@@ -1231,10 +1450,10 @@ package init
          var PlayerMOTD:int = param1;
          var newMOTD:int = param2;
          var result:Array = new Array();
-         var motd:int = Math.max(PlayerMOTD + 1,newMOTD - MOTD_ICON_BACKLOG_MAX);
-         while(motd <= newMOTD)
+         var motdArg:int = Math.max(PlayerMOTD + 1,newMOTD - MOTD_ICON_BACKLOG_MAX);
+         while(motdArg <= newMOTD)
          {
-            list = this.m_rawXml.icons.icon.(@motd == motd);
+            list = this.m_rawXml.icons.icon.(@motd == motdArg);
             index = 0;
             while(index < list.length())
             {
@@ -1243,7 +1462,7 @@ package init
                }
                index++;
             }
-            motd++;
+            motdArg++;
          }
          return result;
       }
@@ -1821,14 +2040,14 @@ package init
          var itemsString:String;
          var list:XMLList = null;
          var typeXML:XML = null;
-         var type:String = param1;
+         var typeArg:String = param1;
          if(Config.usingIndexedSettings)
          {
-            list = this.m_rawXml.incentives["reward_" + type];
+            list = this.m_rawXml.incentives["reward_" + typeArg];
          }
          else
          {
-            list = this.m_rawXml.incentives.reward.(@type == type);
+            list = this.m_rawXml.incentives.reward.(@type == typeArg);
          }
          if(list.length())
          {
@@ -1847,14 +2066,14 @@ package init
          var itemsString:String;
          var list:XMLList = null;
          var typeXML:XML = null;
-         var type:String = param1;
+         var typeArg:String = param1;
          if(Config.usingIndexedSettings)
          {
-            list = this.m_rawXml.incentives["reward_" + type];
+            list = this.m_rawXml.incentives["reward_" + typeArg];
          }
          else
          {
-            list = this.m_rawXml.incentives.reward.(@type == type);
+            list = this.m_rawXml.incentives.reward.(@type == typeArg);
          }
          if(list.length())
          {
@@ -1873,14 +2092,14 @@ package init
          var itemsString:String;
          var list:XMLList = null;
          var typeXML:XML = null;
-         var type:String = param1;
+         var typeArg:String = param1;
          if(Config.usingIndexedSettings)
          {
-            list = this.m_rawXml.incentives["reward_" + type];
+            list = this.m_rawXml.incentives["reward_" + typeArg];
          }
          else
          {
-            list = this.m_rawXml.incentives.reward.(@type == type);
+            list = this.m_rawXml.incentives.reward.(@type == typeArg);
          }
          if(list.length())
          {
@@ -1899,14 +2118,14 @@ package init
          var itemsString:String;
          var list:XMLList = null;
          var typeXML:XML = null;
-         var type:String = param1;
+         var typeArg:String = param1;
          if(Config.usingIndexedSettings)
          {
-            list = this.m_rawXml.incentives["reward_" + type];
+            list = this.m_rawXml.incentives["reward_" + typeArg];
          }
          else
          {
-            list = this.m_rawXml.incentives.reward.(@type == type);
+            list = this.m_rawXml.incentives.reward.(@type == typeArg);
          }
          if(list.length())
          {
@@ -2184,14 +2403,14 @@ package init
       {
          var list:XMLList = null;
          var result:XML = null;
-         var id:String = param1;
+         var idArg:String = param1;
          if(Config.usingIndexedSettings)
          {
-            list = this.m_rawXml.questTrees["questTree_" + id];
+            list = this.m_rawXml.questTrees["questTree_" + idArg];
          }
          else
          {
-            list = this.m_rawXml.questTrees.questTree.(@id == id);
+            list = this.m_rawXml.questTrees.questTree.(@id == idArg);
          }
          result = null;
          if(list.length())
@@ -2205,8 +2424,8 @@ package init
       {
          var list:XMLList = null;
          var result:XML = null;
-         var id:String = param1;
-         list = this.m_rawXml.megaSeriesList.megaSeries.(@id == id);
+         var idArg:String = param1;
+         list = this.m_rawXml.megaSeriesList.megaSeries.(@id == idArg);
          result = null;
          if(list.length())
          {
